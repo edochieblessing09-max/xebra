@@ -1,150 +1,93 @@
 ---
 title: Send other stablecoins
-description: Move USDT, EURC and other stablecoins across chains using Xebra's USDC rail, the two-transaction rule, and what to do when a step fails.
+description: Deliver USDT and other stablecoins using Xebra's USDC rail and NEAR Intents, the two-transaction rule, and what to do when a step fails.
 ---
 
-Xebra's transfer API moves Circle's native USDC one for one over CCTP. To send another stablecoin
-(such as USDT, EURC or DAI) from a source chain, convert it to USDC first and then send the USDC
-through Xebra. To deliver another stablecoin on the destination chain (such as USDT on Tron, TON or
-BNB Chain), send USDC through Xebra into a NEAR Intents 1Click deposit address.
+Xebra's transfer API moves Circle's native USDC one for one over CCTP. To deliver another
+stablecoin on the destination chain (such as USDT on Tron, TON, or BNB Chain), send USDC through
+Xebra into a NEAR Intents 1Click deposit address using `@xebra/sdk/intents`.
 
-Both paths follow the same rule: **two separate transactions**, never built together before the
-first has settled.
+> **Note:** Native non-USDC source transfers in `POST /v1/transfers` are not yet live on the API.
+> The examples below use the shipped `@xebra/sdk` and `@xebra/sdk/intents` surface (`createXebraClient`,
+> `createIntentsRouter`, `pickHub`, `buildDeposit`, and `usdcChainOf`).
 
 ## What you need
 
-- The sender's address on the source chain, holding the source stablecoin and enough of the chain's
-  gas token for both transactions.
+- The sender's address on the source chain, holding enough native USDC and enough of the chain's
+  gas token.
 - The recipient's address on the destination chain.
 - A wallet for the source chain (EIP-1193 on EVM, Freighter on Stellar, etc.). See
   [Wallet integration](/docs/guides/wallet-integration).
-- For source-side conversion: a DEX or aggregator quote on the source chain that swaps the source
-  stablecoin into Circle's native USDC.
-- For destination-side conversion: a 1Click quote from NEAR Intents. See
+- A real (non-dry) 1Click quote from NEAR Intents for the destination stablecoin. See
   [NEAR Intents](/docs/guides/near-intents).
 
 ## The two-transaction rule
 
-When the sender starts with a non-USDC stablecoin, the transfer is always two separate transactions:
+When an EVM source transfer requires an ERC-20 allowance, or when a transfer spans a hub leg and a
+destination settlement, each step is executed in order and confirmed before the next:
 
-1. **Transaction 1 — Swap to USDC on the source chain.** Execute the swap into Circle's native USDC
-   and wait for its receipt to confirm on-chain.
-2. **Transaction 2 — Send USDC through Xebra.** Read the actual USDC amount received from
-   Transaction 1, then call `quote` and `createTransfer` with that amount.
-
-Never call `createTransfer` before Transaction 1 confirms:
-
-- `createTransfer` checks the sender's live USDC balance on-chain before building. Before the swap
-  settles, the API answers [`insufficient_balance`](/docs/errors/insufficient_balance).
-- Swaps can slip. Building the burn with the estimated output instead of the settled output causes
-  either an API refusal or an on-chain revert if the received USDC is even one unit short.
-- On EVM chains, if the sender's USDC allowance is below the amount, `createTransfer` returns an
-  `approve` step before `burn`. Wait for `approve` to confirm before sending `burn`.
+1. **Confirm each step before signing the next.** On EVM chains, if the sender's USDC allowance is
+   below `amount`, `buildDeposit` (via `createTransfer`) returns an `approve` step followed by
+   `burn`. Wait for `approve` to confirm on-chain before sending `burn`.
+2. **Never build a second burn while the first is unaccounted for.** Once `burn` confirms on the
+   source chain, Circle mints native USDC at the 1Click `depositAddress` and NEAR Intents settles
+   the destination stablecoin.
 
 ## Request shape
 
-Once the sender holds USDC, the request shape to Xebra is the standard `quote` and `createTransfer`
-call. Amounts are decimal strings of USDC with at most six decimal places:
+`createIntentsRouter({ client }).buildDeposit` validates the route and calls `createTransfer` with
+the 1Click `depositAddress` as `recipient`:
 
-| Field | `quote` | `createTransfer` | Notes |
-|---|---|---|---|
-| `from` | Required | Required | Source chain id (from [`GET /v1/routes`](/docs/api/routes/list-routes)) |
-| `to` | Required | Required | Destination chain id |
-| `amount` | Required | Required | Settled USDC amount as a decimal string (e.g. `"24.95"`) |
-| `sender` | Optional | Required | Sender address on `from` |
-| `recipient` | Optional | Required | Recipient address on `to` (or 1Click `depositAddress`) |
-| `speed` | Optional | Optional | `"standard"` or `"fast"` (must match between `quote` and `createTransfer`) |
-| `maxTotalFee` | — | Optional | Pass `quote.fees.total` to refuse if fees rose |
+| Field | Required | Notes |
+|---|---|---|
+| `from` | Required | Source chain id (Xebra or NEAR Intents name) |
+| `depositChain` | Required | Hub chain returned by `pickHub(from)` |
+| `amount` | Required | USDC amount as a decimal string with at most 6 places (e.g. `"25"`) |
+| `sender` | Required | Sender address on `from` |
+| `depositAddress` | Required | 1Click deposit address on `depositChain` |
+| `maxTotalFee` | Optional | Pass `quote.fees.total` to refuse if fees rose |
+| `product` | Optional | `"transfer"` (default) or `"rebalance"` |
 
-## In code: swap on source, then send via Xebra
+## In code: deliver another stablecoin via NEAR Intents
 
-Wait for the source swap to confirm, read the settled USDC amount, then quote and build the Xebra
-transfer:
-
-```ts twoslash
-import { createXebraClient } from "@xebra/sdk";
-
-// Your source-chain swapper: swaps USDT/EURC -> native USDC, waits for receipt, returns settled USDC.
-declare function swapToUsdc(params: {
-  chain: "base";
-  fromToken: string;
-  amount: string;
-  sender: `0x${string}`;
-}): Promise<{ txHash: `0x${string}`; usdcReceived: string }>;
-
-// Your wallet: sends an EVM transaction, waits for its receipt, returns the hash.
-declare function sendEvm(tx: { chainId: number; to: string; data: string }): Promise<`0x${string}`>;
-
-const xebra = createXebraClient();
-
-// Transaction 1: swap the source stablecoin into native USDC and wait for finality.
-const swap = await swapToUsdc({
-  chain: "base",
-  fromToken: "USDT",
-  amount: "25",
-  sender: "0xSender...",
-});
-
-// Transaction 2: quote and build the Xebra transfer using the settled USDC amount.
-const quote = await xebra.quote({
-  from: "base",
-  to: "stellar",
-  amount: swap.usdcReceived,
-});
-
-const { steps } = await xebra.createTransfer({
-  from: "base",
-  to: "stellar",
-  amount: swap.usdcReceived,
-  sender: "0xSender...",
-  recipient: "G...",
-  maxTotalFee: quote.fees.total,
-});
-
-let burnHash: `0x${string}` | undefined;
-for (const step of steps) {
-  if (step.tx.kind !== "evm") throw new Error(`unexpected ${step.tx.kind} step`);
-  if (step.expiresAt && Date.now() > Date.parse(step.expiresAt)) {
-    throw new Error("The burn's price has expired; build the transfer again.");
-  }
-  const hash = await sendEvm(step.tx);
-  if (step.id === "burn") burnHash = hash;
-}
-
-if (burnHash) {
-  const status = await xebra.waitForDelivery("base", burnHash);
-  console.log(status.state);
-}
-```
-
-## Delivering another stablecoin on the destination
-
-When the recipient wants another stablecoin (for example, USDT on Tron, TON or BNB Chain), use
-`@xebra/sdk/intents` to send USDC from the source chain straight into a 1Click deposit address on a
-hub chain that Xebra reaches:
+Pick a live hub chain with `pickHub`, quote the USDC leg with `xebra.quote`, and build the deposit
+transactions with `router.buildDeposit`:
 
 ```ts twoslash
 import { createXebraClient } from "@xebra/sdk";
-import { createIntentsRouter } from "@xebra/sdk/intents";
+import { createIntentsRouter, type IntentsToken, usdcChainOf } from "@xebra/sdk/intents";
 
 declare const sender: string; // e.g. Stellar G... address
-declare const depositAddress: string; // issued by 1Click for the destination stablecoin
+declare const depositAddress: string; // issued by 1Click for the destination stablecoin (e.g. USDT)
 
 const xebra = createXebraClient();
 const router = createIntentsRouter({ client: xebra });
 
+// 1. Pick a live hub chain Xebra reaches from the source chain.
 const hub = await router.pickHub("stellar");
 if (!hub) throw new Error("No hub route is live from Stellar right now.");
 
+// 2. Quote the USDC leg to the hub chain.
+const leg = await xebra.quote({ from: "stellar", to: hub, amount: "25" });
+
+// 3. Identify Circle's native USDC asset on the hub chain for your 1Click quote.
+const tokens = (await fetch("https://1click.chaindefuser.com/v0/tokens").then((r) =>
+  r.json(),
+)) as IntentsToken[];
+const hubUsdc = tokens.find((t) => usdcChainOf(t) === hub);
+if (!hubUsdc) throw new Error(`No Circle USDC asset listed on ${hub}.`);
+
+// 4. Build the Xebra transfer straight into the 1Click deposit address.
 const { steps } = await router.buildDeposit({
   from: "stellar",
   depositChain: hub,
   amount: "25",
   sender,
   depositAddress,
+  maxTotalFee: leg.fees.total,
 });
 
-console.log(steps.map((s) => s.id));
+console.log(hubUsdc.assetId, steps.map((s) => s.id));
 ```
 
 See [NEAR Intents](/docs/guides/near-intents) for the full 1Click quote and refund setup.
@@ -152,50 +95,31 @@ See [NEAR Intents](/docs/guides/near-intents) for the full 1Click quote and refu
 ## Errors you may see
 
 - [`insufficient_balance`](/docs/errors/insufficient_balance): the sender's USDC balance is below
-  `amount`. Most often this means `createTransfer` was called before Transaction 1 confirmed, or
-  the swap returned slightly less USDC than quoted.
-- [`amount_below_minimum`](/docs/errors/amount_below_minimum): after swap slippage, the settled
-  USDC is below the route's minimum. The problem's `minimum` field says what is accepted.
+  `amount`.
+- [`amount_below_minimum`](/docs/errors/amount_below_minimum): `amount` is below the route's
+  minimum. The problem's `minimum` field says what is accepted.
 - [`fee_above_limit`](/docs/errors/fee_above_limit): fees rose above `maxTotalFee` between quoting
   and building. Quote again and show the new total.
-- [`route_unavailable`](/docs/errors/route_unavailable): the route or speed is not live right now.
-  Read live routes from [`GET /v1/routes`](/docs/api/routes/list-routes).
+- [`route_unavailable`](/docs/errors/route_unavailable): the route is not live right now. Read live
+  routes from [`GET /v1/routes`](/docs/api/routes/list-routes).
 
 ## When it goes wrong
 
-Because the flow has two separate transactions, there are two distinct checkpoints: Transaction 1
-(the swap) and Transaction 2 (the Xebra burn). A failure in Transaction 2 never undoes Transaction 1
-— the sender simply holds native USDC in their wallet on the source chain.
-
 | What happened | Has money moved? | What to do |
 |---|---|---|
-| The swap quote or Transaction 1 failed / reverted | No. Sender still holds the original stablecoin (minus gas if mined) | Retry the swap or adjust slippage |
-| Transaction 1 confirmed, but returned less USDC than expected | Swapped to USDC on source chain; nothing bridged | Quote and call `createTransfer` with the actual USDC balance |
-| `createTransfer` refused (`insufficient_balance`, `fee_above_limit`, etc.) | Swapped to USDC on source chain; nothing bridged | Fix what the error [`code`](/docs/errors) names, then call `createTransfer` again |
-| The wallet declined Transaction 2 (approval or burn) | Swapped to USDC on source chain; nothing bridged | Offer to resume from Transaction 2 without swapping again |
-| Transaction 2 (`burn`) reverted | Swapped to USDC on source chain; gas for both spent | Check allowance/balance and build Transaction 2 again |
-| The network failed after signing Transaction 2 | Unknown until you read the receipt | Look up the hash on the source chain before building another burn |
-| The burn landed but delivery stopped | Burned and attested; not yet minted | [Claim it](/docs/guides/claim-a-stuck-transfer) |
+| `quote` or `buildDeposit` refused | No | Fix what the error [`code`](/docs/errors) names, then ask again |
+| The wallet declined the approval | No. Nothing is approved | Ask again, or build the transfer again |
+| The wallet declined the burn after the approval | No USDC moved. The approval stands; its gas is spent | Build again: the answer has only the burn |
+| The approval confirmed but the burn reverted | No USDC moved. The approval stands; gas for both is spent | Check allowance/balance and build again |
+| The network failed after signing the burn | Unknown until you read the receipt | Look up the hash on the source chain before building another burn |
+| The burn landed but delivery to the hub stopped | Burned and attested; not yet minted | [Claim it](/docs/guides/claim-a-stuck-transfer) |
 | Destination 1Click swap could not fill | USDC arrived at 1Click; refunded by 1Click | Check the 1Click status and refund address |
 
-### Transaction 1 confirmed, then Transaction 2 failed or was declined
-
-The sender's funds are safe: they hold native USDC in their own wallet on the source chain. Do
-**not** run Transaction 1 again. Resume directly at Transaction 2 (`quote` + `createTransfer`) using
-the sender's current USDC balance, or let the user keep or swap the USDC back.
-
-### Slippage left less USDC than expected
-
-If Transaction 1 settled with less USDC than the initial estimate, calling `createTransfer` with
-the old estimate returns [`insufficient_balance`](/docs/errors/insufficient_balance). Always read
-the settled USDC output (from the swap receipt or the wallet's updated USDC balance) before calling
-`quote` and `createTransfer`.
-
-### The network failed after signing Transaction 2
+### The network failed after signing
 
 Never build and sign a second burn while the first is unaccounted for — both could land and burn
 twice. Check the transaction receipt on the source chain first (`eth_getTransactionReceipt` on EVM,
-or the chain's explorer). Only call `createTransfer` again once the first burn is confirmed not to
+or the chain's explorer). Only call `buildDeposit` again once the first burn is confirmed not to
 have landed.
 
 ### The burn landed but the money did not arrive
@@ -205,7 +129,13 @@ shows `needs_claim` or `failed` with a `claimUrl` where the recipient (or anyone
 mint. See [Claim a stuck transfer](/docs/guides/claim-a-stuck-transfer) and
 [My transfer is stuck](/docs/guides/my-transfer-is-stuck).
 
+### The 1Click swap could not fill
+
+If Circle delivered USDC to the 1Click `depositAddress` but NEAR Intents could not fill the
+destination stablecoin swap, 1Click refunds the USDC to the `refundTo` address set in your 1Click
+quote.
+
 ## Track
 
-Track Transaction 2 using the burn's transaction hash and source chain. See
+Track the Xebra leg using the burn's transaction hash and source chain. See
 [Track a transfer](/docs/guides/track-a-transfer).
