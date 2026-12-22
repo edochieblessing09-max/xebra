@@ -233,8 +233,6 @@ import { Connection, Transaction } from "@solana/web3.js";
 
 const connection = new Connection("https://your-solana-rpc.example", "confirmed");
 const tx = Transaction.from(Buffer.from(step.tx.transaction, "base64"));
-const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash("confirmed");
-tx.recentBlockhash = blockhash;
 const signed = await wallet.signTransaction(tx); // Phantom, Solflare, or any wallet adapter
 
 const signature = await connection.sendRawTransaction(signed.serialize());

@@ -1,15 +1,121 @@
 ---
 title: Send other stablecoins
-description: Deliver USDT and other stablecoins using Xebra's USDC rail and NEAR Intents, the two-transaction rule, and what to do when a step fails.
+description: Send USDT0, PYUSD or USDe between Stellar and EVM chains over LayerZero, or deliver another stablecoin with USDC and NEAR Intents.
 ---
 
-Xebra's transfer API moves Circle's native USDC one for one over CCTP. To deliver another
-stablecoin on the destination chain (such as USDT on Tron, TON, or BNB Chain), send USDC through
-Xebra into a NEAR Intents 1Click deposit address using `@xebra/sdk/intents`.
+Xebra moves Circle's native USDC one for one over CCTP. There are two ways to move another
+stablecoin:
 
-> **Note:** Native non-USDC source transfers in `POST /v1/transfers` are not yet live on the API.
-> The examples below use the shipped `@xebra/sdk` and `@xebra/sdk/intents` surface (`createXebraClient`,
-> `createIntentsRouter`, `pickHub`, `buildDeposit`, and `usdcChainOf`).
+- **Send the coin itself**, between Stellar and an EVM chain, over LayerZero. USDT0, PYUSD and USDe
+  are issued by their own companies, who run the contracts that move them. Xebra builds the
+  transactions; your wallet signs them; Xebra holds nothing.
+- **Deliver another stablecoin** (such as USDT on Tron or TON) by sending USDC into a NEAR Intents
+  deposit address. See [Deliver another stablecoin with NEAR Intents](#deliver-another-stablecoin-with-near-intents).
+
+## Send USDT0, PYUSD or USDe
+
+A coin is offered on a route only while [`GET /v1/routes`](/docs/api/routes/list-routes) lists it in
+that route's `coins`. Ask there; do not assume. When it is on, these go over LayerZero:
+
+| Coin | Between Stellar and |
+|---|---|
+| USDT0 | Ethereum, Arbitrum, OP Mainnet, Polygon, Sei, HyperEVM, Ink, Monad, Plasma, X Layer, Morph |
+| PYUSD | Ethereum |
+| USDe | Ethereum |
+
+It uses the same calls as a USDC transfer, with one more field, `coin`.
+
+1. **Quote** with `coin`. Xebra's fee is the same as for USDC (0.01% plus 0.01 of the coin) and comes
+   out of the amount, so the receiver gets `recipientGets`. LayerZero's own delivery fee is separate:
+   it is in `fees.network`, paid in the source chain's gas coin (XLM from Stellar, ETH on Ethereum),
+   on top of the amount and not part of `fees.total`.
+2. **Build** with `coin`, the `sender` and the `recipient`. The `steps`, in the order to sign them:
+   - `approve`, only where the coin needs it (USDT0 and USDe on Ethereum). It approves what is sent,
+     not the fee.
+   - `send`, which calls the issuer's contract. On an EVM chain it carries LayerZero's fee as its
+     `value`.
+   - `fee`, Xebra's fee as a transfer of the same coin, after the send.
+3. **Sign and submit in order.** From Stellar, the `send` and `fee` transactions are numbered one
+   after the other: sign both, then submit `send` first and `fee` once it is in a ledger.
+4. **Track** with the `send` transaction's hash and the coin.
+
+```ts twoslash
+import { createXebraClient } from "@xebra/sdk";
+
+declare const sender: string; // a Stellar G... account
+declare const recipient: string; // a 0x... address on Arbitrum
+declare const sendTxHash: string; // the hash of the `send` step, once submitted
+
+const xebra = createXebraClient();
+
+const quote = await xebra.quote({ from: "stellar", to: "arbitrum", amount: "25", coin: "USDT0" });
+console.log(quote.recipientGets, quote.fees.network); // what arrives, and LayerZero's fee in XLM
+
+const { steps } = await xebra.createTransfer({
+  from: "stellar",
+  to: "arbitrum",
+  amount: "25",
+  coin: "USDT0",
+  sender,
+  recipient,
+  maxTotalFee: quote.fees.total,
+});
+console.log(steps.map((s) => s.id)); // ["send", "fee"]
+
+// ...sign and submit each step with the sender's wallet, `send` first...
+
+const done = await xebra.waitForDelivery("stellar", sendTxHash, {
+  coin: "USDT0",
+  timeoutMs: 45 * 60_000,
+});
+console.log(done.state, done.deliveryTx);
+```
+
+### How long it takes
+
+LayerZero checks the message on the way, so it is slower than USDC. Measured on 21 December 2026:
+out of Stellar, about half an hour whatever the destination. Into Stellar it depends on the chain it
+starts on: about 2 minutes from Polygon, about 20 from Ethereum and Arbitrum, about 30 from Plasma,
+about 50 from Ink. `waitForDelivery` defaults to 30 minutes, so pass a longer `timeoutMs` as above.
+
+### The receiver has to be able to hold it
+
+A Stellar receiver must be a `G...` account with a trustline for the coin, or a `C...` contract that
+exists. Xebra checks this when it builds and refuses with
+[`invalid_recipient`](/docs/errors/invalid_recipient) before anything is signed: a coin sent to an
+account that cannot hold it would not arrive. The coin's issuer cannot be the receiver either.
+
+### Tracking
+
+`GET /v1/transfers/{chain}/{tx}?coin=USDT0` (or `getTransfer(chain, tx, { coin })`) reads
+LayerZero Scan:
+
+| `state` | Meaning |
+|---|---|
+| `pending` | LayerZero has not seen the transaction yet. It can take a minute after it confirms. |
+| `delivering` | It is on the way. |
+| `delivered` | It arrived; `deliveryTx` is the transaction on the destination. |
+| `failed` | LayerZero could not deliver it yet. The coins are not lost: `reason` says so, and the receiver or anyone else can retry the delivery on LayerZero Scan. |
+
+If LayerZero Scan cannot be read, the answer is a 503
+([`upstream_unavailable`](/docs/errors/upstream_unavailable)), never "not delivered".
+
+### Errors specific to coins
+
+- [`route_unavailable`](/docs/errors/route_unavailable): the coin is not offered on that route, or
+  its issuer has paused sends.
+- [`invalid_recipient`](/docs/errors/invalid_recipient): the receiver cannot hold the coin yet.
+- [`invalid_amount`](/docs/errors/invalid_amount): the coin's contract does not take that amount
+  right now. The amount must also cover Xebra's fee.
+- [`insufficient_balance`](/docs/errors/insufficient_balance): the sender holds less of the coin than
+  the amount, or too little of the gas coin for LayerZero's fee.
+
+## Deliver another stablecoin with NEAR Intents
+
+To deliver another stablecoin on the destination chain (such as USDT on Tron, TON, or BNB Chain),
+send USDC through Xebra into a NEAR Intents 1Click deposit address using `@xebra/sdk/intents`. The
+examples below use the shipped `@xebra/sdk` and `@xebra/sdk/intents` surface (`createXebraClient`,
+`createIntentsRouter`, `pickHub`, `buildDeposit`, and `usdcChainOf`).
 
 ## What you need
 

@@ -211,7 +211,65 @@ Because Circle's fee may be at most a tenth of what is burned, the smallest tran
   };
 }
 
-function routesIndex(routes: RouteInfo[]): Doc {
+export interface RouteCoinEntry {
+  coin: string;
+  from: RouteInfo["from"];
+  to: RouteInfo["to"];
+}
+
+/**
+ * What `/v1/routes` answered, as one entry per route and coin. A route without `coins` (an older
+ * server) carries USDC; a row naming a chain this site has no page for is left out.
+ */
+export function coinEntriesFromApi(body: unknown): RouteCoinEntry[] {
+  const rows = Array.isArray(body) ? body : ((body as { routes?: unknown })?.routes ?? []);
+  const entries: RouteCoinEntry[] = [];
+  if (!Array.isArray(rows)) return entries;
+  const known = (v: unknown): v is RouteInfo["from"] =>
+    typeof v === "string" && Object.hasOwn(ENDPOINT_NAMES, v);
+  for (const row of rows as Array<{ from?: unknown; to?: unknown; coins?: unknown }>) {
+    if (!known(row?.from) || !known(row?.to)) continue;
+    const coins =
+      Array.isArray(row.coins) && row.coins.length > 0 ? (row.coins as unknown[]) : ["USDC"];
+    for (const coin of coins) {
+      if (typeof coin === "string" && coin.trim()) {
+        entries.push({ coin: coin.trim(), from: row.from, to: row.to });
+      }
+    }
+  }
+  return entries;
+}
+
+function coinsSection(routes: RouteInfo[], routeCoins?: readonly RouteCoinEntry[]): string {
+  const entries: readonly RouteCoinEntry[] =
+    routeCoins && routeCoins.length > 0
+      ? routeCoins
+      : routes.map((r) => ({ coin: "USDC", from: r.from, to: r.to }));
+
+  const byCoin = new Map<string, Map<RouteInfo["from"], RouteInfo["to"][]>>();
+  for (const entry of entries) {
+    let sources = byCoin.get(entry.coin);
+    if (!sources) {
+      sources = new Map();
+      byCoin.set(entry.coin, sources);
+    }
+    const dests = sources.get(entry.from) ?? [];
+    if (!dests.includes(entry.to)) dests.push(entry.to);
+    sources.set(entry.from, dests);
+  }
+
+  const blocks = [...byCoin.entries()].map(([coin, sources]) => {
+    const lines = [...sources.entries()].map(
+      ([from, dests]) =>
+        `- **From ${ENDPOINT_NAMES[from]}** to ${list(dests.map((to) => ENDPOINT_NAMES[to]))}.`,
+    );
+    return `### ${coin}\n\n${lines.join("\n")}`;
+  });
+
+  return `## Supported coins\n\n${blocks.join("\n\n")}\n\n`;
+}
+
+function routesIndex(routes: RouteInfo[], routeCoins?: readonly RouteCoinEntry[]): Doc {
   const bySource = new Map<string, RouteInfo[]>();
   for (const r of routes) bySource.set(r.from, [...(bySource.get(r.from) ?? []), r]);
   const sections = [...bySource.entries()]
@@ -233,7 +291,7 @@ function routesIndex(routes: RouteInfo[]): Doc {
 
 Xebra moves native USDC over Circle's CCTP on these ${routes.length} routes. Each page has the fees, timing and what to do if a transfer gets stuck.
 
-${hubSection(hubsWith(routes))}${sections}
+${hubSection(hubsWith(routes))}${coinsSection(routes, routeCoins)}${sections}
 
 More destinations from Stellar are added one at a time: each needs a 48-hour wait on the contract before it goes live, and appears here when it does.
 `,
@@ -474,12 +532,16 @@ function crumbs(name: string, path: string) {
  * Every document, for the routes on offer. Pure: `live.ts` supplies the routes and flags from the
  * build and the contract; tests supply their own.
  */
-export function buildDocs(routes: RouteInfo[], arcViaWrapper: boolean): Doc[] {
+export function buildDocs(
+  routes: RouteInfo[],
+  arcViaWrapper: boolean,
+  routeCoins?: readonly RouteCoinEntry[],
+): Doc[] {
   return [
     overview(routes, arcViaWrapper),
     howItWorks(),
     fees(routes, arcViaWrapper),
-    routesIndex(routes),
+    routesIndex(routes, routeCoins),
     security(arcViaWrapper),
     faqDoc(faqFor(arcViaWrapper)),
     claimDoc(),
